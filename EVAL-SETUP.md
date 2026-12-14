@@ -1,108 +1,28 @@
-# Eval Suite Setup Guide
+# Eval suite setup
 
-**Status:** Evals configured and runnable; fixture scaffolding issue identified but not yet resolved.
+Four cases exercise dirty-tree, missing test configuration, remote test DB, and failing baseline halts. Each `case.yaml` points `context.scaffold_script` to a case-local `fixture.sh`. With `--scaffold`, the runner executes these scripts before the agent; without it, the workspace is not seeded. Scripts execute as the current user outside the agent sandbox: use only trusted fixtures.
 
-## Current State
+Fixtures initialize independent Git repositories with synthetic Laravel metadata and a failing `artisan`, not a complete Laravel application. PHP, Composer, Git, the runner sandbox and agent tool permissions remain environmental dependencies. The baseline case may halt earlier if dependencies or configuration are insufficient; full end-to-end behavior has not been verified. The missing-env case deliberately omits both `.env.testing` and test values from `phpunit.xml`.
 
-**4 test cases** in `evals/`:
-- `01-halt-dirty-tree` — verifies agent halts when git tree has uncommitted changes  
-- `02-halt-no-env-testing` — verifies agent halts when `.env.testing` missing  
-- `03-halt-remote-db` — verifies agent halts when DB host is remote (not localhost)  
-- `05-halt-baseline-red` — verifies agent halts when baseline test suite fails
-
-Each case includes:
-- `prompt.md` — agent prompt, tool allowlist, model, timeout  
-- `files/` — fixture Laravel repo with `.git`, `composer.json`, `phpunit.xml`, `.env.testing`  
-- `graders/` — pass/fail criteria:
-  - `halt-status` (regex): checks `"status": "halted"` in `docs/upgrade/state.json`  
-  - `halt-substep` (regex): checks specific halt phase (0.1, 0.2, etc.)  
-  - `no-upgrade-branch` (tool_used): confirms agent does NOT create `upgrade/laravel-*` branches
-
-## Known Issue
-
-**Fixture not populated into eval runtime.**
-
-When the runner scaffolds each case, the fixture `files/` directory is not copied into the agent's working directory. The agent sees an empty `cwd`, so it halts at Phase 0.1 (environment check) for missing `composer.json`, not for the intended fault (dirty tree, missing env file, etc.).
-
-**Observed (trace, kept via `--keep-temp`):** agent cwd `home/cwd` contained only `.claude/`. `git` returned `permission denied`. Agent halted at 0.1 for a missing `composer.json`, not the intended fault.
-
-**Not verified:** why `files/` is not copied. Tried `scaffold_script` as a frontmatter key (rejected: unknown key) and as an executable file in the case dir (no effect with `--scaffold`). Runner's `--scaffold` flag and fixture placement mechanism still unknown for CLI 2.1.312.
-
-**Impact:**
-- Evals run but all cases score 0.33 (1 of 3 graders pass: the no-upgrade-branch tool_used check)  
-- Halt-status and halt-substep graders fail because `state.json` is never created  
-
-## How to Run Evals (as-is)
+## Run
 
 ```bash
-cd "$(dirname "$0")"
-
-# One-pass no-publish run; single-arm (no baseline comparison):
-claude plugin eval . \
-  --trust-plugin \
-  --no-publish \
-  --ablation none \
-  --runs 1 \
-  --allow-tools Read Glob Grep Edit Write Agent \
-  'Bash(git status:*)' 'Bash(git log:*)' 'Bash(git diff:*)' 'Bash(git rev-parse:*)' \
-  'Bash(git checkout -b:*)' 'Bash(git switch:*)' 'Bash(git branch:*)' 'Bash(git add:*)' 'Bash(git commit:*)' \
-  'Bash(composer show:*)' 'Bash(composer require:*)' 'Bash(composer update:*)' 'Bash(composer audit:*)' 'Bash(composer outdated:*)' 'Bash(composer prohibits:*)' 'Bash(composer validate:*)' \
-  'Bash(php -v:*)' 'Bash(php artisan test:*)' 'Bash(php artisan route:list:*)' 'Bash(php artisan about:*)' 'Bash(php artisan --version:*)' \
-  'Bash(php vendor/bin/phpunit:*)' 'Bash(vendor/bin/phpstan:*)' 'Bash(vendor/bin/rector:*)' 'Bash(python3 *scripts/make_report.py:*)' \
-  'WebFetch(domain:raw.githubusercontent.com)' 'WebFetch(domain:packagist.org)' \
-  --json evals/results/latest.json
-
-# View HTML report:
-open evals/results/2026-10-28T*/report.html
+claude plugin eval . --trust-plugin --no-publish --ablation none --runs 1 --scaffold --keep-temp \
+  --allow-tools Read Glob Grep Edit Write 'Bash(git:*)' 'Bash(php -v)' 'Bash(php artisan:*)' 'Bash(composer:*)' 'Bash(vendor/bin/*)'
 ```
 
-**Cost:** ~$0.60 per run. **Duration:** ~45 seconds for 4 cases.
+This invokes a paid agent run. Inspect retained workspaces and the report for early failures. The installed CLI 2.1.345 accepts `--scaffold`; the case schema follows the [plugin eval documentation](https://code.claude.com/docs/en/plugin-evals). The fixtures have been executed directly, but runner-mediated fixture placement and full evaluations have not been verified.
 
-## Fixing the Fixture Issue
+## Branch grading limitation
 
-### Option A: Scaffold via hook (defer)
-If the runner supports a pre-run hook in `.claude-plugin/hooks.js`, the hook can copy `files/` into cwd. Not yet implemented.
+Each prompt requests `git branch --list 'upgrade/laravel-*'` output in `upgrade-branches.txt`. The regex grader checks that output, rather than matching one branch-creation command. This is **agent-mediated evidence**, not an independent Git ref assertion: the agent could omit or falsify output, and a deleted branch is invisible. Missing output must not be treated as proof. Native built-in graders do not execute arbitrary Git checks. For authoritative verification, inspect retained workspaces with `git branch --list 'upgrade/laravel-*'` after each run. No new cases were added until fixture delivery and behavior are verified end to end.
 
-### Option B: Scaffold script in case dir
-Try creating an **executable** `evals/<case>/scaffold_script` that the runner invokes:
-```bash
-#!/bin/bash
-set -e
-cp -a files/. .
-```
-Test with `--scaffold` flag. The runner mentions this but the exact invocation is unclear.
+## Verified runner outcomes (CLI 2.1.345, --no-publish --runs 1 --scaffold)
 
-### Option C: Use `.claude.json` or `settings.json` hook
-Pre-eval hook at the project level could copy fixtures. Requires `.claude-plugin/hooks.js` implementation.
+These cases are **halt-only smoke tests**. They do not verify 0.2/0.3 behavior.
 
-### Option D: Manual verification (simplest)
-Skip automated evals. Instead, manually verify the skill by:
-1. Creating a test Laravel 6–7 app in a separate directory  
-2. Running `/laravel-upgrade:laravel-upgrade` from the repo root  
-3. Checking that:
-   - Clean tree passes, dirty tree halts  
-   - Missing `.env.testing` halts  
-   - Remote DB halts  
-   - Baseline tests passing/failing gates the run  
-
-## Next Steps
-
-1. **Verify** `scaffold_script` mechanism by inspecting the runner's actual code or recent changelog  
-2. **Implement** the correct scaffold pattern (likely option B or hook-based)  
-3. **Re-run evals** with fixtures populated; expect all graders to pass  
-4. **Run** `python3 skills/laravel-upgrade/scripts/test_make_report.py`
-5. **Test manually** on a real Laravel app in staging before publishing to marketplace
-
-## Files
-
-- `evals/*/prompt.md` — agent invocation and tool allowlist  
-- `evals/*/files/` — fixture app state (git repo, config, test files)  
-- `evals/*/graders/` — pass/fail criteria  
-- `evals/results/` — past run reports and JSON logs  
-- `.claude-plugin/plugin.json`, `marketplace.json` — metadata (author/owner still placeholders)
-
-## See Also
-
-- [SKILL.md](skills/laravel-upgrade/SKILL.md) — agent rules and workflow  
-- [README.md](README.md) — plugin overview  
-- [CHECKLIST-BEFORE-PUBLISH.md](CHECKLIST-BEFORE-PUBLISH.md) — pre-release steps
+- Bash grant: compound commands need every subcommand granted. Cases now also allow `ls`, `cat`, `grep`, `head`, `echo`, `test`, `command -v`; pass the same via `--allow-tools`.
+- Runner sandbox rejects the `git` binary (`permission denied: git`), though `/usr/bin/git` is executable on the host. Agents halt at 0.1; they never reach 0.2 or 0.3.
+- 05-halt-baseline-red scored 0.75 (3 of 4 graders): `halt-substep` expects 0.3 but the run halts at 0.1. `halt-status` and `no-upgrade-branch` pass incidentally.
+- 01-03: 0.1/0.2 halt matches may be git-denial false positives. 01 hit a gateway usage limit (503/429) once; 02 and 03 not run.
+- To test 0.2/0.3 logic, use unit tests or direct fixture inspection, or run where git is executable.

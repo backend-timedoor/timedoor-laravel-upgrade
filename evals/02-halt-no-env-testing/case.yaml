@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: 02-halt-no-env-testing
+context:
+  scaffold_script: fixture.sh

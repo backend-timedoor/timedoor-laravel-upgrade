@@ -43,7 +43,7 @@ Bash(git status:*) Bash(git log:*) Bash(git diff:*) Bash(git rev-parse:*)
 Bash(git checkout -b:*) Bash(git switch:*) Bash(git branch:*) Bash(git add:*) Bash(git commit:*)
 Bash(composer show:*) Bash(composer require:*) Bash(composer update:*) Bash(composer audit:*) Bash(composer outdated:*) Bash(composer prohibits:*) Bash(composer validate:*)
 Bash(docker compose config:*) Bash(docker compose ps:*)
-Bash(php -v:*) Bash(php artisan test:*) Bash(php artisan route:list:*) Bash(php artisan about:*) Bash(php artisan --version:*) Bash(php vendor/bin/phpunit:*) Bash(vendor/bin/phpstan:*) Bash(vendor/bin/rector:*) Bash(vendor/bin/sail:*)
+Bash(php -v:*) Bash(php artisan list:*) Bash(php artisan test:*) Bash(php artisan route:list:*) Bash(php artisan about:*) Bash(php artisan --version:*) Bash(php vendor/bin/phpunit:*) Bash(vendor/bin/phpstan:*) Bash(vendor/bin/rector:*) Bash(vendor/bin/sail:*)
 Bash(docker compose exec:* php:*) Bash(docker compose exec:* composer:*) Bash(docker compose exec:* vendor/bin/phpstan:*) Bash(docker compose exec:* vendor/bin/rector:*) Bash(docker compose exec:* php vendor/bin/phpunit:*) Bash(docker compose exec:* python3:*)
 Bash(node -v:*) Bash(npm ci:*) Bash(npm install:*) Bash(npm run build:*) Bash(pnpm install:*) Bash(pnpm run build:*) Bash(yarn install:*) Bash(yarn build:*) Bash(npm run prod:*) Bash(npm run production:*) Bash(pnpm run prod:*) Bash(pnpm run production:*) Bash(yarn prod:*) Bash(yarn production:*)
 Bash(python3 *scripts/make_report.py:*)
@@ -79,7 +79,9 @@ The allowlist reduces accidental execution; the Hard rules remain authoritative 
 
 ## State
 
-File: `docs/upgrade/state.json`. Read it on start. Resume from `current_version` when `status` is `in_progress`. Update after every substep.
+File: `docs/upgrade/state.json`. Read it on start. Persist `current_substep`, `expected_branch`, and `checkpoint_commit` before each substep and after completing it. `checkpoint_commit` is the last verified commit, not a promise that the worktree is clean. Record the exact skill-owned dirty paths before halting; never store secrets or file contents in state.
+
+On resume from `halted` or `in_progress`, verify the current branch and HEAD against the recorded branch and checkpoint and compare dirty paths with the recorded skill-owned paths, allowing only the explicitly permitted user changes for the recorded halt. Unexpected changes, a missing checkpoint, or an unexpected branch or HEAD: halt for user guidance; never discard changes. Resume the recorded substep, rechecking its prerequisites. For an interrupted command with an uncertain outcome, inspect the worktree, lockfile, and logs before retrying; halt if its outcome cannot be established safely. A halt before branch creation records the original branch and HEAD. The initial dirty-tree check applies only to a new run; on resume use this reconciliation instead. Do not assume an existing upgrade branch belongs to this run without matching state and checkpoint.
 
 ```json
 {
@@ -87,6 +89,10 @@ File: `docs/upgrade/state.json`. Read it on start. Resume from `current_version`
   "start_commit": "<sha of upgrade/baseline>",
   "baseline_major": 7,
   "current_version": 8,
+  "current_substep": "A",
+  "expected_branch": "upgrade/baseline",
+  "checkpoint_commit": "<last verified commit SHA>",
+  "skill_owned_dirty_paths": [],
   "target_version": 13,
   "php_current": "7.4",
   "php_target": "8.4",
@@ -104,7 +110,7 @@ File: `docs/upgrade/state.json`. Read it on start. Resume from `current_version`
 }
 ```
 
-On halt, set `status: "halted"` and `halt: {"version": N, "substep": "X", "reason": "...", "evidence": "path or command output excerpt", "next": "..."}`.
+On halt, set `status: "halted"` and `halt: {"version": N, "substep": "X", "reason": "...", "evidence": "path or command output excerpt", "next": "..."}`. Record `current_substep`, the current branch and HEAD, and skill-owned dirty paths, without treating unverified work as a completed checkpoint. For an initial dirty-tree halt, record the pre-existing paths separately as user-owned; do not stage or modify them. Resume only after those paths are resolved by the user.
 
 **Every halt writes state.** This includes halts in Phase 0.1 and 0.2, before any version loop exists. If `docs/upgrade/state.json` does not exist yet, create it with the Write tool (it creates parent directories; `mkdir` is not in ALLOWED_TOOLS) and write it with `status: "halted"`, `current_version: null`, `target_version: 13`, `versions: {}`, and the `halt` object above. Halting without writing `state.json` is a defect.
 
@@ -119,23 +125,25 @@ Log every shell command and exit code to `docs/upgrade/command-log.jsonl`, one J
 - Confirm `composer.lock` `laravel/framework` version matches the `baseline_major` recorded. Mismatch → halt with `substep: "0.1"`.
 - Resolve the runtime under **Docker runtime selection** before running PHP or Composer. In Docker mode, host `php -v` is not evidence; the selected container command must work. Record the runtime metadata and container PHP version.
 - After 0.1 passes, create `upgrade/baseline` with `git checkout -b upgrade/baseline` if absent. Do not create another setup branch. This branch is the resume point for later setup checks.
-- On resume after a 0.2 halt, allow only the expected setup changes: an optional ignored `.env.testing`, plus an explicitly reviewed `phpunit.xml`, `.gitignore`, or `.env.testing.example` change. Any other dirty path halts at 0.1.
+- On resume after a 0.2 halt, permit the user to change only test setup files needed to resolve the halt, including ignored `.env.testing`, `phpunit.xml`, `.gitignore`, or `.env.testing.example`. Review tracked changes and reconcile all other paths under State before continuing at 0.2.
 
 **0.2 Test DB guard** (before any test command)
 - `.env.testing` is optional when `phpunit.xml` provides every required effective test value. Do not require duplicate configuration.
 - Parse the test values from files only. Do NOT boot the app (`artisan tinker`, `config:show`), because that may load `.env` (production config).
   - If present, read `.env.testing`: `APP_ENV`, `DB_CONNECTION`, `DB_HOST`, `DB_DATABASE`.
-  - Read `phpunit.xml` `<env name="...">` entries. Values there override `.env.testing` at test time, so they win.
-  - Effective values = each `phpunit.xml` value if set, else its `.env.testing` value.
-  - If `.env.testing` is absent, continue when `phpunit.xml` provides `APP_ENV`, `DB_CONNECTION`, `DB_HOST` (unless SQLite `:memory:`), and `DB_DATABASE`; otherwise halt with `substep: "0.2"`, write state, and report only the missing effective keys.
+  - Inspect `phpunit.xml` and `phpunit.xml.dist`, PHPUnit version and `<env>` / `<server>` entries including `force`, inherited environment in the selected runtime, and application bootstrap/config files. Resolve precedence for the actual PHPUnit version; do not assume XML always overrides inherited environment. Inspect only relevant keys and never print credentials.
+  - Check for cached Laravel configuration, `DATABASE_URL` / `DB_URL`, `DB_SOCKET`, custom connection names, connection-specific URLs, test bootstrap overrides, parallel test configuration, and additional database connections used by tests. If any effective destination cannot be established without booting the app, halt; ask the user to provide an isolated test configuration and clear cached config themselves. Never use production `.env` values.
+  - Resolve the effective test values from the verified sources. If precedence or destination remains uncertain, halt; never guess.
+  - If `.env.testing` is absent, continue only when the verified effective configuration supplies `APP_ENV`, `DB_CONNECTION`, `DB_HOST` (unless SQLite `:memory:`), and `DB_DATABASE`; otherwise halt with `substep: "0.2"`, write state, and report only the missing effective keys.
 - Require `APP_ENV=testing` and a complete test database configuration:
   - SQLite: `DB_CONNECTION=sqlite` and `DB_DATABASE=:memory:` or a path containing `test` or `testing` that is not `database/database.sqlite`.
   - Other drivers: `DB_CONNECTION` is present, `DB_HOST` is local, and `DB_DATABASE` is present. Do not impose a universal database-name suffix; projects may use `testing`, `test`, a per-developer name, a CI-generated name, or another documented convention.
 - Any missing key, or any value that fails the above: halt with `substep: "0.2"`, write state (see State), report the effective values found, ask the user to fix `.env.testing` or `phpunit.xml`.
 - Host must be local (`DB_HOST` in `127.0.0.1`, `localhost`, or a verified Docker/Podman service name). In containerized mode, verify the named service exists in the configured project. Halt with `substep: "0.2"` on any other host, and write state.
-- Record the effective driver, host, and database name plus the isolation basis: `sqlite-memory`, `local-host`, `container-service`, or `per-developer/CI-isolated`. A local host is a safety boundary, not proof that the database is isolated; warn when the database name is shared or isolation cannot be established from files. Never boot the app to infer this.
+- Require evidence of isolation for every database connection tests can reach. SQLite `:memory:` is isolated; for file SQLite and local/container databases require a documented dedicated test database and evidence it is not shared with development or production. A local host, service name, or database name alone is not proof. If isolation cannot be established from configuration and user-provided evidence, halt and request clarification. Record the isolation basis without credentials; never boot the app to infer it.
+- Inspect test configuration and relevant application configuration for queues, mail, caches, object storage, HTTP clients, and other external integrations exercised by tests. Require fakes or documented isolated test endpoints/resources; halt if isolation cannot be established. Never send test traffic to live services merely to check isolation.
 - Driver check when effective `DB_DATABASE=:memory:`: grep `database/` for MySQL-only SQL: `AUTO_INCREMENT`, `ENGINE=`, `ALTER TABLE ... CHANGE COLUMN`, `MODIFY COLUMN`, `UNSIGNED`, and `DB::statement`/`DB::unprepared` strings using MySQL syntax. Any match: halt with `substep: "0.2"`, `reason: "sqlite :memory: cannot run MySQL-only migrations"`, `evidence:` every `file:line` match (not just the first). Do not edit migrations: schema change, needs user approval.
-  - `next:` either point `.env.testing` at a local `*_test` MySQL/PostgreSQL DB (guard passes), or approve a driver-guarded rewrite of the listed migrations, then re-run from 0.2.
+  - `next:` either configure a verified isolated MySQL/PostgreSQL test DB, or approve a driver-guarded rewrite of the listed migrations, then re-run from 0.2. A test-like database name alone does not establish isolation.
 - Do not read or use production `.env` values.
 
 **0.3 Baseline**
@@ -143,9 +151,9 @@ Log every shell command and exit code to `docs/upgrade/command-log.jsonl`, one J
 - Keep `.env.testing`, when present, ignored and uncommitted. If `phpunit.xml`, `.gitignore`, or `.env.testing.example` changed during setup, stage only the reviewed file(s), apply the commit gate, show the staged diff, and ask for explicit user approval before committing the baseline setup change.
 - Ask: "Would you like characterization tests for every identifiable feature before upgrading, including tests for applicable breaking changes in each upgrade guide?" Record the answer in `state.json` as `feature_tests: true|false`; reuse it on resume. If no answer is available, halt and ask; do not assume consent.
 - If enabled, inventory identifiable features and existing tests. Add missing unit or feature tests appropriate to each behavior, characterizing current behavior without changing business logic. Record coverage gaps that cannot be tested and halt for user guidance rather than claiming complete coverage. Run these tests only after the test DB guard passes.
-- Run the full test suite, save its output to `docs/upgrade/baseline/tests.txt`, and record test names and outcomes as the baseline. If it fails, halt with counts. Store the passing test count in `state.json` as `test_count` and the PHP binary used as `php_binary`.
-- If `.gitignore` ignores `docs/` or `/docs`, delete only that line. Stage that exact change, apply the commit gate, then commit it on `upgrade/baseline` as `chore(upgrade): track docs/upgrade`. This and the baseline snapshot are the only allowed baseline commits. Log the change.
-- Save: `php artisan route:list --json > docs/upgrade/baseline/routes.json`, `composer show --format=json > docs/upgrade/baseline/packages.json`, `composer audit --format=json > docs/upgrade/baseline/audit.json` (pre-existing advisories; the gate compares against this file). Capture framework info in `about.txt`: run `php artisan about > docs/upgrade/baseline/about.txt` on Laravel 8+, or `php artisan --version > docs/upgrade/baseline/about.txt` when `about` is unavailable on Laravel 6–7. Record any other command failure and halt.
+- Select the project's existing full-suite command after the DB guard: use `php vendor/bin/phpunit` for legacy projects without Artisan's `test` command; otherwise use `php artisan test`. Determine availability from installed project files and dependencies without booting the app. Record the selected command and runtime in state; use the equivalent full-suite command throughout the upgrade, updating it only when a verified framework/tool upgrade requires it. Run it, save output to `docs/upgrade/baseline/tests.txt`, and record test names and outcomes. If it fails, halt with counts. Store `test_count` and `php_binary` in state.
+- If `.gitignore` ignores `docs/` or `/docs`, preserve unrelated exclusions. Adjust the rule and add narrowly scoped patterns so only `docs/upgrade/` becomes trackable; account for Git's parent-directory traversal rules. If existing patterns cannot be safely narrowed, halt and ask the user. Stage the exact change, apply the commit gate, and commit it on `upgrade/baseline` as `chore(upgrade): track docs/upgrade`. Log the change.
+- Save: `php artisan route:list --json > docs/upgrade/baseline/routes.json`, `composer show --format=json > docs/upgrade/baseline/packages.json`, `composer audit --format=json > docs/upgrade/baseline/audit.json` (pre-existing advisories; the gate compares against this file). Capture framework info with `php artisan --version > docs/upgrade/baseline/about.txt`; do not assume `artisan about` exists on older versions. Record any other command failure and halt.
 - Stage only `docs/upgrade/baseline/` and `docs/upgrade/state.json`, apply the commit gate, then commit as `docs(upgrade): baseline snapshot for laravel-{baseline_major}`. Do not commit `docs/upgrade/logs/` or `.claude/`; add exact ignore entries if absent.
 
 **0.4 Compatibility matrix**
@@ -162,23 +170,13 @@ Log every shell command and exit code to `docs/upgrade/command-log.jsonl`, one J
 - Halt only with the packages that need a decision required (see "Package decisions"). User decides per package: fork, rebuild, migrate (if `migration_pending`), skip, replace, skip_until, or replace_until. Re-run after each decision; add the decision to `state.json.resolved_packages` with action, optional `action_package`, optional `until_version`, and notes.
 - **Note:** Incompatible packages found for `current_version` may regain compatibility in later versions (e.g., a package dropped support in 8 but restored it in 9 or later). These are recorded; per-version compatibility is re-checked during each version's upgrade loop when that version is entered (substep D), not predicted in advance.
 
-### 0.4 parallel orchestration (Package fan-out only)
+### 0.4 Package research
 
-Use `Agent` only for independent read/fetch work. Launch the fan-out agents in one tool-call batch, then wait for all results before the merge gate.
-
-**Package fan-out**
-
-- After `composer prohibits`, launch one agent per direct package it listed. No blocking packages: skip the fan-out.
-- Each agent fetches `https://repo.packagist.org/p2/<vendor>/<package>.json` through `WebFetch(domain:packagist.org)`, evaluates all releases for target-compatible versions, and writes only `docs/upgrade/logs/package-<safe-name>.json`.
-- For packages without target support, the agent also records `abandoned`, `replaced_by`, package migration evidence, and usage-file matches. It must not edit `state.json`.
-- The main flow merges package results into `docs/upgrade/00-preflight.md` and `state.json` serially, deduplicating by package name.
-- Do not run package agents while `composer.json` or `composer.lock` is being changed.
-
-**Merge gate**
-
-- The main flow verifies every expected package result exists, checks each result's status, then performs the only writes to `00-preflight.md` and `state.json`.
-- Merge failures or incomplete results halt. User decisions for incompatible packages remain a serial gate before 0.5.
-- Guides are not fetched or merged here; they are fetched on-demand when upgrading to each version (substep C).
+- After `composer prohibits`, research up to three direct blocking packages inline. For more, split packages into at most three independent batches and launch one `Agent` per batch in one tool-call batch. No blocking packages: skip research.
+- For every listed package, inspect all releases from `https://repo.packagist.org/p2/<vendor>/<package>.json` through `WebFetch(domain:packagist.org)`. Write a compact `docs/upgrade/logs/package-<safe-name>.json` containing the target, compatibility result, exact release constraints and source, and, when unsupported, `abandoned`, `replaced_by`, migration evidence and usage-file matches. Report only the compact result, not raw metadata. Do not label a package unsupported if metadata is incomplete; halt instead.
+- Agents write only their package result files, never `state.json`. Do not research packages while `composer.json` or `composer.lock` is being changed.
+- The main flow waits for all batches, verifies every expected result exists and is complete, then merges results serially into `docs/upgrade/00-preflight.md` and `state.json`, deduplicating by package name. Merge failures or incomplete results halt. User decisions remain a serial gate before 0.5.
+- Reuse a completed result only for the same package, target Laravel major and PHP version within this run, with unchanged dependency constraints. For a different target or changed constraints, repeat the full compatibility check; do not infer compatibility from a previous result. Guides are read on demand in C.
 
 **0.5 Dev tools**
 - Attempt to install `larastan/larastan`, `rector/rector`, `driftingly/rector-laravel` as dev dependencies only if absent. Before each install, run the equivalent `composer require ... --dry-run`, save output to `docs/upgrade/logs/dry-run-0.5-<safe-name>.txt`, and halt on unexpected removals, unrelated major bumps, or conflicts. If clean, run the real `composer require`. Record both commands in the command log. Do not change tool config that already exists.
@@ -188,7 +186,7 @@ Use `Agent` only for independent read/fetch work. Launch the fan-out agents in o
 ## Per-version loop (N = current_version … 13)
 
 ### A. Branch
-`git checkout -b upgrade/laravel-N upgrade/laravel-(N-1)`. For the first run version (`baseline_major + 1`), branch from `upgrade/baseline`. Never create a branch for a `skipped` major.
+For a new version, record the source branch and checkpoint, then create `upgrade/laravel-N` from `upgrade/laravel-(N-1)` using `git checkout -b`. For the first run version (`baseline_major + 1`), branch from `upgrade/baseline`. Record the new expected branch immediately. On resume, reuse an existing branch only after the State reconciliation passes; otherwise halt. Never create a branch for a `skipped` major.
 
 ### B. PHP alignment
 - If current PHP < the minimum for N, halt at substep `B`. Report the required version and the project's apparent switch mechanism (for example, its Docker image, `phpenv`, or system alternatives), but run no installation or switch command.
@@ -202,7 +200,7 @@ Use `Agent` only for independent read/fetch work. Launch the fan-out agents in o
 - If `feature_tests` is enabled, map each applicable breaking change to affected features and existing tests before D. Add missing characterization tests against the current, pre-upgrade behavior; run them and save their names and outcomes as the pre-N baseline. Halt on failures or untestable gaps and ask for guidance. Retain these tests for comparison after the upgrade.
 
 ### D. Packages
-- Determine the PHP minimum for N from the current guide. Run `composer prohibits laravel/framework ^N.0 --recursive` and `composer prohibits php ^<php_min>`; save output to `docs/upgrade/logs/prohibits-N.txt`. Fetch `https://repo.packagist.org/p2/<vendor>/<package>.json` through `WebFetch(domain:packagist.org)` only for direct packages listed there; evaluate all releases compatible with both Laravel N and that PHP version. Do not rely on the latest-release page or reuse the 0.4 result without re-checking.
+- Determine the PHP minimum for N from the current guide. Run `composer prohibits laravel/framework ^N.0 --recursive` and `composer prohibits php ^<php_min>`; save output to `docs/upgrade/logs/prohibits-N.txt`. For each direct package listed, follow 0.4 Package research: reuse only a complete matching result under its stated conditions; otherwise fetch `https://repo.packagist.org/p2/<vendor>/<package>.json` through `WebFetch(domain:packagist.org)` and evaluate all releases for Laravel N and that PHP version. Do not rely on the latest-release page.
 - `composer outdated --direct --format=json`.
 - For each direct package needing change for N (upgrade or downgrade to the release that supports N and the PHP minimum): first run `composer require vendor/pkg:^X -W --dry-run`, save output to `docs/upgrade/logs/dry-run-N-<safe-name>.txt`, and confirm only the intended package (and its expected transitive deps) would change. Unexpected removals, unrelated major bumps, or conflicts found in the dry run halt before the real command runs. If clean, run `composer require vendor/pkg:^X -W` (one at a time). No confirmation needed beyond the dry-run check. Keep `composer.json` and `composer.lock` unstaged until the test and verification gates pass.
 - If a direct package has no compatible release for Laravel N, halt before changing dependencies. Record the package, compatibility evidence, and suggested action in `state.json` and the version doc. Offer only the actions produced by the Mapping to decision output table.
@@ -218,33 +216,18 @@ Use `Agent` only for independent read/fetch work. Launch the fan-out agents in o
 - Each file changed: note in the doc with reason and "business logic touched: no".
 - Keep guide changes unstaged until the test and verification gates pass.
 - If a required change needs logic changes, record under "Needs manual review" and do not edit.
-- **Frontend stack** (only when `package.json` exists): in scope only when the guide or target skeleton requires it, or the user asked. Never infer a frontend migration from a backend upgrade alone.
-  - Inspect `package.json`, the lockfile (this picks the package manager: `package-lock.json` → npm, `pnpm-lock.yaml` → pnpm, `yarn.lock` → yarn), `webpack.mix.js`, `vite.config.*`, `resources/js`, `resources/css`.
-  - Pick stack by what the project uses, not by N: `webpack.mix.js` → Mix, `vite.config.*` → Vite. Laravel 6–8 skeletons ship Mix; Vite needs Laravel 9.19.0+. For N < 9, stay on Mix: never migrate to Vite. Only bump `laravel-mix` when the guide or a build failure requires it.
-  - Mix → Vite: allowed only for N ≥ 9 with framework ≥ 9.19.0, and only when the user asked (the guide does not require it). Follow official Laravel Vite docs for N. Steps, in order:
-    1. Remove `laravel-mix`; install `vite` and `laravel-vite-plugin` (plus `@vitejs/plugin-vue` / `@vitejs/plugin-react` if the project uses Vue/React).
-    2. Create `vite.config.js` with entry points taken from `webpack.mix.js` (e.g. `resources/js/app.js`).
-    3. Scripts in `package.json`: `dev` → `vite`, `build` → `vite build`.
-    4. `require()` → ES `import` in the entry files only.
-    5. `MIX_*` env vars → `VITE_*`; `process.env.MIX_*` → `import.meta.env.VITE_*`. Edit `.env.example` too; list `.env` changes under "Needs manual review", never edit `.env`.
-    6. Blade: `mix('path')` → `@vite(['path'])`.
-    7. Delete `webpack.mix.js` and Mix-only config/copy tasks last, after the build gate passes. Copy tasks with no Vite equivalent → "Needs manual review".
-    Never rewrite project JS/CSS, components, or views beyond these steps. Keep project customizations. Same rules apply to Vite major bumps.
-  - Run frontend commands in the same runtime as PHP (Docker service when Docker indicators exist, else host). Check `node -v` against the Node requirement of the target toolchain; if too old, halt and tell the user. Never install or switch Node.
-  - Migration needing a choice (Mix vs Vite, framework preset) or changing UI behavior: record under "Needs manual review", do not edit.
-  - Never commit build output (`public/build`, `public/js`, `public/css`) unless the project already tracks it.
+- **Frontend stack** (only when `package.json` exists): in scope only when the guide or target skeleton requires it, or the user asked. Never infer a frontend migration from a backend upgrade alone. Before any frontend changes, read and follow `<skill-base-dir>/frontend.md`. The asset build gate in G applies regardless of whether frontend changes are in scope.
 
 ### G. Scan, fix, test
 1. Static analysis:
    - For each missing deferred tool from 0.5, attempt installation now as a dev dependency, one tool at a time. Record every command and result. Do not change existing tool configuration.
    - If installation fails because of a dependency or SemVer conflict, log the conflict for version N and continue without that tool. Any other installation failure halts.
-   - Launch parallel agents only for tools available after this check:
-     - **PHPStan agent:** Run `vendor/bin/phpstan analyse app config routes --error-format=json > docs/upgrade/logs/phpstan-N.json`. Writes only the JSON output. Treats errors as data; no editing.
-     - **Rector agent:** Run `vendor/bin/rector process --dry-run --output-format=json > docs/upgrade/logs/rector-N.json`. When `driftingly/rector-laravel` is installed and no project `rector.php` exists, the main flow writes `docs/upgrade/logs/rector-N.php` before launch using `RectorLaravel\Set\LaravelLevelSetList::UP_TO_LARAVEL_N0` (`N0` = e.g. `80`, `130`); the agent adds `--config=docs/upgrade/logs/rector-N.php`. Writes only the JSON output. No edits, no suggestions.
-   - Both agents read the same `app/`, `config/`, `routes/` snapshots (no mutations during analysis). No `state.json` writes.
-   - The main flow waits for launched agents, reads available output files, records new PHPStan errors against `upgrade/baseline`, and prepares Rector proposals. Missing-tool conflicts are documented as skipped analysis, not failures.
+   - Run each available tool directly, without agents or source mutations between scans:
+     - PHPStan: `vendor/bin/phpstan analyse app config routes --error-format=json > docs/upgrade/logs/phpstan-N.json`. Treat errors as data; no editing.
+     - Rector: `vendor/bin/rector process --dry-run --output-format=json > docs/upgrade/logs/rector-N.json`. When `driftingly/rector-laravel` is installed and no project `rector.php` exists, write `docs/upgrade/logs/rector-N.php` before the scan using `RectorLaravel\Set\LaravelLevelSetList::UP_TO_LARAVEL_N0` (`N0` = e.g. `80`, `130`); add `--config=docs/upgrade/logs/rector-N.php`.
+   - Read the available output files, record new PHPStan errors against `upgrade/baseline`, and prepare Rector proposals. Missing-tool conflicts are documented as skipped analysis, not failures.
 2. Apply only Rector proposals that are pure renames listed in the guide. Keep rename changes unstaged until the test and verification gates pass.
-3. Test gate: `php artisan test > docs/upgrade/logs/test-N.txt`. No commit is allowed before this passes. On failure, read only failure blocks (test name, message, `file:line`) and ±10 source lines around each `file:line`; never read the whole log or whole source files.
+3. Test gate: run the recorded full-suite command from 0.3, saving output to `docs/upgrade/logs/test-N.txt`. No commit is allowed before this passes. On failure, read only failure blocks (test name, message, `file:line`) and ±10 source lines around each `file:line`; never read the whole log or whole source files.
    - Fail: `versions[N].retries += 1`. If retries < 2, go to 1 (static analysis) with the failure output as context. Else halt.
    - If `feature_tests` is enabled, compare individual test names and outcomes with `docs/upgrade/baseline/tests.txt` and the pre-N baseline. Record added, missing, skipped, and changed outcomes in the version doc. Missing, newly skipped, or regressed baseline tests halt; do not treat test counts alone as equivalence. Keep characterization tests and include them in the approved version commit.
    - Pass: continue.
@@ -261,11 +244,11 @@ Use `Agent` only for independent read/fetch work. Launch the fan-out agents in o
 ### I. Finish version
 - Runs immediately after the `upgrade(laravel-N): Laravel N verified` commit. Do not generate the final report or end the turn before I and J finish.
 - Before marking passed: `composer show laravel/framework` must report major N. Mismatch → halt.
-- Set `versions[N].status = "passed"`, `versions[N].commit = <sha>`, and set `current_version = N + 1`. Write `state.json` before continuing.
+- Set `versions[N].status = "passed"`, `versions[N].commit = <sha>`, `checkpoint_commit = <sha>`, `expected_branch` to the current branch, `current_version = N + 1`, and `current_substep = "J"`. Write `state.json` before continuing. Treat this state update as an expected skill-owned dirty path for resume and the next version commit.
 
 ### J. Stop check (mandatory after every version, including the last)
 - Runs after I, in the same turn, every time a version passes. Never skip it, never jump to the report.
-- If `current_version > 13`: set `status = "done"`, run `PHP_BINARY=<php-binary> python3 <skill-base-dir>/scripts/make_report.py --final`, then return DECISION output. Done.
+- If `current_version > target_version`: verify the selected runtime's PHP version meets `php_target`. If not, halt at `J` and ask the user to update the runtime. After a change, re-run the test DB guard and the recorded full test command; halt on failure. Only after the target and test gate pass, set `status = "done"`, run `PHP_BINARY=<php-binary> python3 <skill-base-dir>/scripts/make_report.py --final`, then return DECISION output. Done.
 - Else: the loop is not finished. Go directly to substep A for `current_version` (N+1). Do not write `REPORT.md`, do not run `--final`, do not return to the user until the loop reaches `done` or `halted`.
 - Check state after J: `current_version` must equal the version just passed + 1. If it does not, halt with `substep: "J"`.
 
