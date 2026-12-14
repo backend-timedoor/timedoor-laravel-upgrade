@@ -49,7 +49,7 @@ claude plugin eval . \
   'Bash(composer show:*)' 'Bash(composer require:*)' 'Bash(composer update:*)' 'Bash(composer audit:*)' 'Bash(composer outdated:*)' 'Bash(composer prohibits:*)' 'Bash(composer validate:*)' \
   'Bash(php -v:*)' 'Bash(php artisan test:*)' 'Bash(php artisan route:list:*)' 'Bash(php artisan about:*)' 'Bash(php artisan --version:*)' \
   'Bash(php vendor/bin/phpunit:*)' 'Bash(vendor/bin/phpstan:*)' 'Bash(vendor/bin/rector:*)' 'Bash(python3 *scripts/make_report.py:*)' \
-  'WebFetch(domain:laravel.com)' 'WebFetch(domain:packagist.org)' \
+  'WebFetch(domain:raw.githubusercontent.com)' 'WebFetch(domain:packagist.org)' \
   --json evals/results/latest.json
 
 # View HTML report:
