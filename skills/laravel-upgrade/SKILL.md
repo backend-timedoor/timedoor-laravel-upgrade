@@ -147,7 +147,7 @@ Log every shell command and exit code to `docs/upgrade/command-log.jsonl`, one J
 - Stage only `docs/upgrade/baseline/` and `docs/upgrade/state.json`, apply the commit gate, then commit as `docs(upgrade): baseline snapshot for laravel-{baseline_major}`. Do not commit `docs/upgrade/logs/` or `.claude/`; add exact ignore entries if absent.
 
 **0.4 Compatibility matrix**
-- Do not fetch upgrade guides in bulk. Instead, fetch `https://raw.githubusercontent.com/laravel/docs/{N}.x/upgrade.md` on-demand when upgrading to version N (substep C). Save to `docs/upgrade/guides/N.md`. Record the PHP minimum per version.
+- Bundled official guides live at `<skill-base-dir>/guides/NN.md` (`07.md` through `13.md`). Use the matching local file during substep C; fetch only the current version from `https://raw.githubusercontent.com/laravel/docs/{N}.x/upgrade.md` if its bundled file is missing. Record the PHP minimum per version.
 - Run `composer prohibits laravel/framework ^{current_version}.0 --recursive` and `composer prohibits php ^{php_min}` (PHP minimum for `current_version`). Packages absent from both outputs are compatible; record them as auto-resolved without fetching metadata. Save output to `docs/upgrade/logs/prohibits-{current_version}.txt`.
 - For each direct package listed by `prohibits`, fetch `https://repo.packagist.org/p2/<vendor>/<package>.json` to get all releases (not just latest). Find a release that supports `current_version` (the first Laravel version to be upgraded to, = `baseline_major + 1`) and the PHP minimum for that version. Write `docs/upgrade/00-preflight.md`.
 - Collect all packages with no supporting release for `current_version`. For each:
@@ -193,8 +193,8 @@ Use `Agent` only for independent read/fetch work. Launch the fan-out agents in o
 - Resume after the user switches PHP. Confirm with `php -v`, record the binary/version, then run the test suite. Failure counts toward retries (see G).
 
 ### C. Fetch and read the guide
-- Fetch only `https://raw.githubusercontent.com/laravel/docs/N.x/upgrade.md` for the current N. Retry once on failure; a second failure halts at substep `C`.
-- Save only the current guide to `docs/upgrade/guides/N.md`; do not fetch or save guides for later versions until their upgrade loop begins.
+- Read `<skill-base-dir>/guides/NN.md` for the current N (`07.md` for Laravel 7, etc.). If missing, fetch only `https://raw.githubusercontent.com/laravel/docs/N.x/upgrade.md`; retry once on failure, then halt at substep `C`.
+- Copy only the current guide to `docs/upgrade/guides/N.md`; do not copy or fetch guides for later versions until their upgrade loop begins.
 - **Write gate:** the guide must exist on disk before anything else in this substep. Verify with `Read docs/upgrade/guides/N.md`; it must be non-empty and contain breaking-change content (a "Breaking Changes" section or categorized "High/Medium/Low Impact Changes" sections). Missing or empty file: halt at `C` (reason: "guide not saved"). Do not continue from the fetch result alone, and do not proceed to D on memory of the guide.
 - Read `docs/upgrade/guides/N.md`. Build a checklist of "Breaking Changes" and required file changes in `docs/upgrade/N-laravel-N.md` under "Official guide checklist". Mark each item `applies` or `n/a` with a reason. Each item cites its guide section heading.
 
