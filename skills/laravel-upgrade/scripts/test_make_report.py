@@ -10,6 +10,9 @@ import make_report as mr  # noqa: E402
 import json
 import os
 import tempfile
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest.mock import patch
 
 with tempfile.TemporaryDirectory() as tmp:
     state_dir = Path(tmp) / "docs" / "upgrade"
@@ -38,5 +41,35 @@ assert twice.count(mr.BEGIN) == 1 and "body2" in twice and "body1" not in twice
 custom = f"# Doc\n\nnotes\n\n{mr.BEGIN}\nold\n{mr.END}\n\nmore\n"
 out = mr.replace_generated(custom, "new")
 assert "notes" in out and "more" in out and "old" not in out
+
+# Missing executables must not prevent final report and decision generation.
+for missing in ("composer", "php", "both"):
+    with tempfile.TemporaryDirectory() as tmp:
+        previous_cwd = os.getcwd()
+        try:
+            os.chdir(tmp)
+            baseline = Path("docs/upgrade/baseline")
+            baseline.mkdir(parents=True)
+            (baseline.parent / "state.json").write_text(json.dumps({"versions": {}, "status": "halted"}))
+            (baseline / "packages.json").write_text('{"installed": []}')
+            (baseline / "routes.json").write_text('[]')
+            # Empty PATH deterministically hides both binaries; fake the other when testing one.
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            for executable, output in (("composer", '{"installed": []}'), ("php", '[]')):
+                if missing not in (executable, "both"):
+                    binary = bin_dir / executable
+                    binary.write_text(f"#!/bin/sh\nprintf '%s' '{output}'\n")
+                    binary.chmod(0o755)
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}, clear=True), redirect_stdout(StringIO()) as stdout:
+                mr.run_final()
+            report = (baseline.parent / "REPORT.md").read_text()
+            decision = (baseline.parent / "DECISION.md").read_text()
+            assert "Status: halted" in decision and stdout.getvalue() == decision
+            assert ("composer show failed:" in report) == (missing in ("composer", "both"))
+            assert ("route:list failed:" in report) == (missing in ("php", "both"))
+            assert "No such file or directory" in report
+        finally:
+            os.chdir(previous_cwd)
 
 print("make_report self-check: ok")

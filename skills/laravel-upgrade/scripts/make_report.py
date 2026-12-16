@@ -107,7 +107,10 @@ def package_diff():
     if not base.exists():
         return "_No baseline packages snapshot._"
     before = {p["name"]: p["version"] for p in json.loads(base.read_text()).get("installed", [])}
-    r = subprocess.run(["composer", "show", "--format=json"], capture_output=True, text=True)
+    try:
+        r = subprocess.run(["composer", "show", "--format=json"], capture_output=True, text=True)
+    except FileNotFoundError as exc:
+        return f"_composer show failed: {exc}_"
     if r.returncode != 0:
         return f"_composer show failed: {r.stderr.strip()[:200]}_"
     after = {p["name"]: p["version"] for p in json.loads(r.stdout).get("installed", [])}
@@ -122,11 +125,14 @@ def route_diff():
     base = UP / "baseline" / "routes.json"
     if not base.exists():
         return "_No baseline routes snapshot._"
-    r = subprocess.run(
-        [get_php_binary(), "artisan", "route:list", "--json"],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        r = subprocess.run(
+            [get_php_binary(), "artisan", "route:list", "--json"],
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError as exc:
+        return f"_route:list failed: {exc}_"
     if r.returncode != 0:
         return f"_route:list failed: {r.stderr.strip()[:200]}_"
     key = lambda x: f"{x.get('method','')} {x.get('uri','')}"
